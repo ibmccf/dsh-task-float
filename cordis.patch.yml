@@ -1,0 +1,3 @@
+- insert:
+    - id: task-float
+      name: '@ibmccf/dsh-task-float'

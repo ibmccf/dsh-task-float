@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Task float",
+    "description": "Windows only. An always-on-top window lists running DSH sessions, lets you allow or reject each pending permission request, and offers panel size plus background-opacity sliders (opacity never fades the text). Its preferences live in DSH Settings under \"Task float\": choose whether the window opens together with DSH (on by default). A button at the sidebar foot opens the window again after it was closed. Closing the window hands approvals back to the normal in-app prompt; it closes itself when DSH quits."
+  }
+}
