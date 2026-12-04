@@ -44,6 +44,12 @@ $script:lastState = ''
 $script:scale = 1.0
 $script:bgAlpha = 1.0
 $script:width = 340
+$script:snapHide = $false
+$script:collapsed = $false
+$script:lastInteraction = 0
+$script:snappedSides = @{ Left = $false; Right = $false; Top = $false; Bottom = $false }
+$script:expandedGeometry = $null
+$script:lastStatePayload = $null
 $script:savedLeft = $null
 $script:savedTop = $null
 $script:positioned = $false
@@ -136,6 +142,7 @@ function Read-Preferences {
       $candidate = [double]$saved.width
       if ($candidate -ge 240 -and $candidate -le 560) { $script:width = $candidate }
     }
+    if ($null -ne $saved.snapHide) { $script:snapHide = [bool]$saved.snapHide }
   } catch {
     $script:scale = 1.0
   }
@@ -152,6 +159,7 @@ function Save-Preferences {
       top = [math]::Round($window.Top, 0)
       bgAlpha = [math]::Round($script:bgAlpha, 2)
       width = [math]::Round($script:width, 0)
+      snapHide = [bool]$script:snapHide
     } | ConvertTo-Json -Compress
     [System.IO.File]::WriteAllText($script:prefsPath, $payload, [System.Text.Encoding]::UTF8)
   } catch {
@@ -239,7 +247,17 @@ function Apply-Width {
 }
 
 $stack = New-Object System.Windows.Controls.StackPanel
-$root.Child = $stack
+
+# Collapsed form: a narrow icon strip shown instead of the whole panel.
+$script:strip = New-Object System.Windows.Controls.StackPanel
+$script:strip.Visibility = 'Collapsed'
+$script:strip.HorizontalAlignment = 'Center'
+$script:strip.Margin = New-Object System.Windows.Thickness 0, 2, 0, 2
+
+$shell = New-Object System.Windows.Controls.StackPanel
+[void]$shell.Children.Add($stack)
+[void]$shell.Children.Add($script:strip)
+$root.Child = $shell
 
 # Header row: status dot, title + meta, settings and collapse buttons.
 $header = New-Object System.Windows.Controls.Grid
@@ -348,6 +366,13 @@ function Get-SnappedPosition {
     $dockedBottom = $true
   }
   $script:dockedBottom = $dockedBottom
+  $snappedRightEdge = [math]::Abs(($snappedLeft + $width) - $area.Right) -le 1.5 -and [math]::Abs($Left + $width - $area.Right) -le $threshold
+  $script:snappedSides = @{
+    Left = [math]::Abs($Left - $area.Left) -le $threshold
+    Right = $snappedRightEdge
+    Top = [math]::Abs($Top - $area.Top) -le $threshold
+    Bottom = $dockedBottom
+  }
   $snappedLeft = [math]::Min([math]::Max($snappedLeft, $area.Left), [math]::Max($area.Left, $area.Right - $width))
   # Never let the window slide under the taskbar: clamp with the real height.
   $maxTop = [math]::Max($area.Top, $area.Bottom - $height)
@@ -360,6 +385,10 @@ function Get-SnappedPosition {
 # growing down under the taskbar.
 function Reflow-Window {
   try { $window.UpdateLayout() } catch { }
+  if ($script:collapsed) {
+    Anchor-Collapsed
+    return
+  }
   $area = [System.Windows.SystemParameters]::WorkArea
   $height = [double]$window.ActualHeight
   $width = [double]$window.ActualWidth
@@ -407,6 +436,7 @@ $header.Add_MouseLeftButtonUp({
   $target = Get-SnappedPosition -Left $window.Left -Top $window.Top
   $window.Left = $target.Left
   $window.Top = $target.Top
+  $script:lastInteraction = [Environment]::TickCount
   Save-Preferences
 })
 
@@ -484,6 +514,25 @@ $script:opacitySlider.Add_ValueChanged({
 })
 [void]$script:settingsRow.Children.Add($script:opacityLabel)
 [void]$script:settingsRow.Children.Add($script:opacitySlider)
+# Snap-hide toggle: collapse to the strip after 5 idle seconds on a snapped edge.
+$script:snapHideCheck = New-Object System.Windows.Controls.CheckBox
+$script:snapHideCheck.FontSize = 11.5
+$script:snapHideCheck.Margin = New-Object System.Windows.Thickness 0, 10, 0, 0
+$script:snapHideCheck.Foreground = Brush $script:palette.fg
+$script:snapHideCheck.Content = ''
+$script:snapHideCheck.IsChecked = [bool]$script:snapHide
+$script:snapHideCheck.Add_Checked({
+  $script:snapHide = $true
+  $script:lastInteraction = [Environment]::TickCount
+  Save-Preferences
+})
+$script:snapHideCheck.Add_Unchecked({
+  $script:snapHide = $false
+  Save-Preferences
+  if ($script:collapsed) { Expand-Window }
+})
+[void]$script:settingsRow.Children.Add($script:snapHideCheck)
+
 [void]$script:settingsRow.Children.Add($script:hintLabel)
 
 # Scrollable body.
@@ -711,6 +760,123 @@ function Add-GroupHeader {
 
 # ---------------------------------------------------------------------- update
 
+# ---------------------------------------------------------------- snap hide
+
+# @returns whether the window currently sits flush with a work-area edge.
+function Test-AnySnappedEdge {
+  return [bool]($script:snappedSides.Left -or $script:snappedSides.Right -or $script:snappedSides.Top -or $script:snappedSides.Bottom)
+}
+
+# Keep the collapsed strip glued to the edge it was snapped to.
+function Anchor-Collapsed {
+  try { $window.UpdateLayout() } catch { }
+  $area = [System.Windows.SystemParameters]::WorkArea
+  $width = [double]$window.ActualWidth * [math]::Max(1.0, [double]$script:scale)
+  $height = [double]$window.ActualHeight * [math]::Max(1.0, [double]$script:scale)
+  if ($script:snappedSides.Right) { $window.Left = $area.Right - $width }
+  elseif ($script:snappedSides.Left) { $window.Left = $area.Left }
+  if ($script:snappedSides.Bottom) { $window.Top = $area.Bottom - $height }
+  elseif ($script:snappedSides.Top) { $window.Top = $area.Top }
+}
+
+# One status glyph per task: amber = pending approval, spinner = running, grey = finished.
+function Rebuild-Strip {
+  $script:strip.Children.Clear()
+  $icons = @()
+  $state = $script:lastStatePayload
+  if ($null -ne $state) {
+    foreach ($approval in @($state.approvals)) { if ($null -ne $approval) { $icons += 'warn' } }
+    foreach ($group in @($state.groups)) {
+      if ($null -eq $group) { continue }
+      foreach ($row in @($group.running)) { if ($null -ne $row) { $icons += 'run' } }
+      foreach ($row in @($group.finished)) { if ($null -ne $row) { $icons += 'done' } }
+    }
+  }
+  if ($icons.Count -eq 0) { $icons = @('idle') }
+  foreach ($kind in $icons) {
+    $glyph = New-Object System.Windows.Controls.Grid
+    $glyph.Width = 14
+    $glyph.Height = 14
+    $glyph.Margin = New-Object System.Windows.Thickness 0, 3, 0, 3
+    if ($kind -eq 'run') {
+      $spinner = New-Object System.Windows.Shapes.Ellipse
+      $spinner.Width = 10
+      $spinner.Height = 10
+      $spinner.HorizontalAlignment = 'Center'
+      $spinner.VerticalAlignment = 'Center'
+      $spinner.Stroke = Brush $script:tones.ok
+      $spinner.StrokeThickness = 1.6
+      $dashes = New-Object System.Windows.Media.DoubleCollection
+      [void]$dashes.Add(1.3)
+      [void]$dashes.Add(2.4)
+      $spinner.StrokeDashArray = $dashes
+      $spinner.StrokeDashCap = 'Round'
+      $spinner.RenderTransformOrigin = New-Object System.Windows.Point(0.5, 0.5)
+      $rotation = New-Object System.Windows.Media.RotateTransform
+      $spinner.RenderTransform = $rotation
+      $spin = New-Object System.Windows.Media.Animation.DoubleAnimation(0, 360, ([System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(1100))))
+      $spin.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
+      $rotation.BeginAnimation([System.Windows.Media.RotateTransform]::AngleProperty, $spin)
+      $glyph.Children.Add($spinner)
+    } else {
+      $dot = New-Object System.Windows.Shapes.Ellipse
+      $dot.Width = 8
+      $dot.Height = 8
+      $dot.HorizontalAlignment = 'Center'
+      $dot.VerticalAlignment = 'Center'
+      $colour = $script:tones.ok
+      if ($kind -eq 'warn') { $colour = $script:tones.warn }
+      elseif ($kind -eq 'done') { $colour = $script:tones.idle }
+      $dot.Fill = Brush $colour
+      $glyph.Children.Add($dot)
+    }
+    [void]$script:strip.Children.Add($glyph)
+  }
+}
+
+# Shrink the window to the status-only strip, anchored to the snapped edge.
+function Collapse-Window {
+  if ($script:collapsed) { return }
+  if (-not (Test-AnySnappedEdge)) { return }
+  $script:expandedGeometry = @{ Left = $window.Left; Top = $window.Top; Width = $root.Width }
+  $script:collapsed = $true
+  Rebuild-Strip
+  $stack.Visibility = 'Collapsed'
+  $script:strip.Visibility = 'Visible'
+  $root.MinWidth = 0
+  $root.Padding = New-Object System.Windows.Thickness 6, 5, 6, 5
+  $stripVisual = 32
+  $root.Width = [math]::Round($stripVisual / [math]::Max(1.0, [double]$script:scale), 0)
+  try { $window.UpdateLayout() } catch { }
+  Anchor-Collapsed
+  Write-Log 'collapsed to status strip'
+}
+
+# Restore the full panel exactly where it was.
+function Expand-Window {
+  if (-not $script:collapsed) { return }
+  $script:collapsed = $false
+  $script:strip.Visibility = 'Collapsed'
+  $stack.Visibility = 'Visible'
+  $root.MinWidth = 220
+  $root.Padding = New-Object System.Windows.Thickness 10, 8, 10, 9
+  if ($null -ne $script:expandedGeometry) {
+    $root.Width = $script:expandedGeometry.Width
+    $window.Left = $script:expandedGeometry.Left
+    $window.Top = $script:expandedGeometry.Top
+  } else {
+    Apply-Width
+  }
+  $script:lastInteraction = [Environment]::TickCount
+  $script:lastState = ''
+  Write-Log 'restored from status strip'
+}
+
+$script:strip.Cursor = [System.Windows.Input.Cursors]::Hand
+$script:strip.Add_MouseLeftButtonDown({
+  param($sender, $eventArgs)
+  Expand-Window
+})
 function Update-Panel {
   if (-not $script:positioned) { [void](Position-Window) }
   $state = $null
@@ -750,6 +916,13 @@ function Update-Panel {
     }
   }
   $script:finishedCount = $finishedTotal
+  $script:lastStatePayload = $state
+  if ($null -ne $script:snapHideCheck) {
+    $label = [string]$state.ui.snapHide
+    if ([string]::IsNullOrEmpty($label)) { $label = 'Snap hide' }
+    $script:snapHideCheck.Content = $label
+  }
+  if ( -ne ) { .ToolTip = [string].ui.snapHideHint }
 
   # Finished rows clear when the user comes back to the DSH window (not before).
   $foreground = Test-DshForeground
@@ -772,6 +945,12 @@ function Update-Panel {
   $script:widthLabel.Text = ([string]$state.ui.width) + ' ' + ([math]::Round($script:width)) + 'px'
   $script:opacityLabel.Text = ([string]$state.ui.opacity) + ' ' + ([math]::Round($script:bgAlpha * 100)) + '%'
   $script:hintLabel.Text = [string]$state.ui.hint
+
+  if ($script:collapsed) {
+    Rebuild-Strip
+    Reflow-Window
+    return
+  }
 
   # Change detection: rebuild only when the rendered content differs.
   $fingerprint = $state.rev.ToString() + '|' + $script:scale.ToString('0.00') + '|' + ([string]$state.header.meta)
@@ -844,6 +1023,21 @@ $script:closeButton.Add_Click({
 
 # ------------------------------------------------------------------- run loop
 
+function Refresh-SnapEdges {
+  try {
+    $area = [System.Windows.SystemParameters]::WorkArea
+    $width = [double]$window.ActualWidth * [math]::Max(1.0, [double]$script:scale)
+    $height = [double]$window.ActualHeight * [math]::Max(1.0, [double]$script:scale)
+    $tolerance = 2
+    $script:snappedSides = @{
+      Left = [math]::Abs($window.Left - $area.Left) -le $tolerance
+      Right = [math]::Abs(($window.Left + $width) - $area.Right) -le $tolerance
+      Top = [math]::Abs($window.Top - $area.Top) -le $tolerance
+      Bottom = [math]::Abs(($window.Top + $height) - $area.Bottom) -le $tolerance
+    }
+  } catch { }
+}
+
 function Position-Window {
   try { $window.UpdateLayout() } catch { }
   $width = [double]$window.ActualWidth
@@ -864,6 +1058,9 @@ function Position-Window {
   $window.Top = [math]::Min([math]::Max($top, $area.Top + 4), $maxTop)
   $window.Opacity = 1
   $script:positioned = $true
+  $script:lastInteraction = [Environment]::TickCount
+  try { $window.UpdateLayout() } catch { }
+  Refresh-SnapEdges
 }
 
 $window.Add_Loaded({
@@ -882,8 +1079,34 @@ $timer.Add_Tick({
 })
 $timer.Start()
 
+# Snap-hide: track pointer activity, collapse after 5 idle seconds on a snapped edge.
+$markInteraction = { $script:lastInteraction = [Environment]::TickCount }
+$root.Add_MouseMove($markInteraction)
+$root.Add_MouseDown($markInteraction)
+$root.Add_MouseUp($markInteraction)
+$root.Add_MouseWheel($markInteraction)
+$script:lastInteraction = [Environment]::TickCount
+
+$script:hideTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:hideTimer.Interval = [TimeSpan]::FromMilliseconds(800)
+$script:hideTimer.Add_Tick({
+  try {
+    if (-not $script:snapHide -or $script:collapsed) { return }
+    if ($script:settingsOpen -or $script:draggingHeader) {
+      $script:lastInteraction = [Environment]::TickCount
+      return
+    }
+    if (-not (Test-AnySnappedEdge)) { return }
+    if (([Environment]::TickCount - $script:lastInteraction) -ge 5000) { Collapse-Window }
+  } catch {
+    Write-Log ('snap-hide tick error: ' + $_.Exception.Message)
+  }
+})
+$script:hideTimer.Start()
+
 $window.Add_Closed({
   $timer.Stop()
+  if ($null -ne $script:hideTimer) { $script:hideTimer.Stop() }
   Write-Log 'window closed'
 })
 
