@@ -100,7 +100,10 @@ $acquired = $false
 for ($attempt = 0; $attempt -lt 20; $attempt++) {
   try {
     $created = $false
-    $mutex = New-Object System.Threading.Mutex($true, 'Local\dsh-task-float-panel', [ref]$created)
+    # One window per profile; a distinct name lets tests run beside the real panel.
+$mutexName = 'Local\dsh-task-float-panel'
+if (-not [string]::IsNullOrEmpty($env:DSH_TASK_FLOAT_MUTEX)) { $mutexName = $env:DSH_TASK_FLOAT_MUTEX }
+$mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$created)
     if ($created) {
       $script:singleInstance = $mutex
       $acquired = $true
@@ -877,6 +880,11 @@ $script:strip.Add_MouseLeftButtonDown({
   param($sender, $eventArgs)
   Expand-Window
 })
+# Belt and braces: any click on the collapsed window restores it.
+$window.Add_MouseLeftButtonDown({
+  param($sender, $eventArgs)
+  if ($script:collapsed) { Expand-Window }
+})
 function Update-Panel {
   if (-not $script:positioned) { [void](Position-Window) }
   $state = $null
@@ -921,8 +929,8 @@ function Update-Panel {
     $label = [string]$state.ui.snapHide
     if ([string]::IsNullOrEmpty($label)) { $label = 'Snap hide' }
     $script:snapHideCheck.Content = $label
+    $script:snapHideCheck.ToolTip = [string]$state.ui.snapHideHint
   }
-  if ( -ne ) { .ToolTip = [string].ui.snapHideHint }
 
   # Finished rows clear when the user comes back to the DSH window (not before).
   $foreground = Test-DshForeground
@@ -1028,7 +1036,8 @@ function Refresh-SnapEdges {
     $area = [System.Windows.SystemParameters]::WorkArea
     $width = [double]$window.ActualWidth * [math]::Max(1.0, [double]$script:scale)
     $height = [double]$window.ActualHeight * [math]::Max(1.0, [double]$script:scale)
-    $tolerance = 2
+    # WPF rounds window placement (a few DIPs at 200% scaling), so stay generous.
+    $tolerance = 6
     $script:snappedSides = @{
       Left = [math]::Abs($window.Left - $area.Left) -le $tolerance
       Right = [math]::Abs(($window.Left + $width) - $area.Right) -le $tolerance
