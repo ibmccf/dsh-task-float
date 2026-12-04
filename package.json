@@ -1,6 +1,6 @@
 {
     "name":  "@ibmccf/dsh-task-float",
-    "version":  "1.5.0",
+    "version":  "1.6.0",
     "private":  true,
     "description":  "Windows always-on-top DSH task panel: running sessions grouped by workspace, pending-permission approval, size/width/opacity settings.",
     "license":  "MIT",

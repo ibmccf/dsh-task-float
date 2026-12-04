@@ -67,6 +67,9 @@ const COPY = {
   width: '浮窗宽度',
   snapHide: '吸附隐藏',
   snapHideHint: '吸附到屏幕边缘后，闲置 5 秒自动缩成状态图标条，点击即可恢复。',
+  soundDone: '任务完成时播放音效',
+  soundApproval: '权限申请时播放音效',
+  soundHint: '使用系统提示音（Windows\Media），浮窗关闭时不会响。',
   opacity: '背景透明度',
   hint: '拖动标题栏移动浮窗',
   seconds: (value) => `${value} 秒`,
@@ -663,6 +666,7 @@ export class SidecarBridge {
         if (workspace !== undefined) this.workspaces.set(key, workspace)
       }
       groupFor(workspace).running.push({
+        id: key,
         title: resolved,
         detail: this.runningText(agent, now),
         tag: session?.header?.origin === 'subagent' ? COPY.subagent : '',
@@ -683,6 +687,7 @@ export class SidecarBridge {
     const visible = done.slice(0, FINISHED_LIMIT)
     for (const entry of visible) {
       groupFor(entry.workspace).finished.push({
+        id: entry.id,
         title: entry.title,
         detail: COPY.doneFor(this.elapsedOf(entry.started, entry.finishedAt)),
       })
@@ -709,6 +714,9 @@ export class SidecarBridge {
         opacity: COPY.opacity,
         snapHide: COPY.snapHide,
         snapHideHint: COPY.snapHideHint,
+        soundDone: COPY.soundDone,
+        soundApproval: COPY.soundApproval,
+        soundHint: COPY.soundHint,
         hint: COPY.hint,
       },
       approvals: pending,

@@ -50,6 +50,12 @@ $script:lastInteraction = 0
 $script:snappedSides = @{ Left = $false; Right = $false; Top = $false; Bottom = $false }
 $script:expandedGeometry = $null
 $script:lastStatePayload = $null
+$script:soundDone = $true
+$script:soundApproval = $true
+$script:cueInit = $false
+$script:seenApprovals = @{}
+$script:seenFinished = @{}
+$script:lastCueAt = @{ done = 0; approval = 0 }
 $script:savedLeft = $null
 $script:savedTop = $null
 $script:positioned = $false
@@ -146,6 +152,8 @@ function Read-Preferences {
       if ($candidate -ge 240 -and $candidate -le 560) { $script:width = $candidate }
     }
     if ($null -ne $saved.snapHide) { $script:snapHide = [bool]$saved.snapHide }
+    if ($null -ne $saved.soundDone) { $script:soundDone = [bool]$saved.soundDone }
+    if ($null -ne $saved.soundApproval) { $script:soundApproval = [bool]$saved.soundApproval }
   } catch {
     $script:scale = 1.0
   }
@@ -163,6 +171,8 @@ function Save-Preferences {
       bgAlpha = [math]::Round($script:bgAlpha, 2)
       width = [math]::Round($script:width, 0)
       snapHide = [bool]$script:snapHide
+      soundDone = [bool]$script:soundDone
+      soundApproval = [bool]$script:soundApproval
     } | ConvertTo-Json -Compress
     [System.IO.File]::WriteAllText($script:prefsPath, $payload, [System.Text.Encoding]::UTF8)
   } catch {
@@ -536,6 +546,39 @@ $script:snapHideCheck.Add_Unchecked({
 })
 [void]$script:settingsRow.Children.Add($script:snapHideCheck)
 
+# Cue toggles: a short system sound on task completion and on a new approval.
+$script:soundDoneCheck = New-Object System.Windows.Controls.CheckBox
+$script:soundDoneCheck.FontSize = 11.5
+$script:soundDoneCheck.Margin = New-Object System.Windows.Thickness 0, 6, 0, 0
+$script:soundDoneCheck.Foreground = Brush $script:palette.fg
+$script:soundDoneCheck.Content = ''
+$script:soundDoneCheck.IsChecked = [bool]$script:soundDone
+$script:soundDoneCheck.Add_Checked({
+  $script:soundDone = $true
+  Save-Preferences
+})
+$script:soundDoneCheck.Add_Unchecked({
+  $script:soundDone = $false
+  Save-Preferences
+})
+[void]$script:settingsRow.Children.Add($script:soundDoneCheck)
+
+$script:soundApprovalCheck = New-Object System.Windows.Controls.CheckBox
+$script:soundApprovalCheck.FontSize = 11.5
+$script:soundApprovalCheck.Margin = New-Object System.Windows.Thickness 0, 4, 0, 0
+$script:soundApprovalCheck.Foreground = Brush $script:palette.fg
+$script:soundApprovalCheck.Content = ''
+$script:soundApprovalCheck.IsChecked = [bool]$script:soundApproval
+$script:soundApprovalCheck.Add_Checked({
+  $script:soundApproval = $true
+  Save-Preferences
+})
+$script:soundApprovalCheck.Add_Unchecked({
+  $script:soundApproval = $false
+  Save-Preferences
+})
+[void]$script:settingsRow.Children.Add($script:soundApprovalCheck)
+
 [void]$script:settingsRow.Children.Add($script:hintLabel)
 
 # Scrollable body.
@@ -885,6 +928,81 @@ $window.Add_MouseLeftButtonDown({
   param($sender, $eventArgs)
   if ($script:collapsed) { Expand-Window }
 })
+# ---------------------------------------------------------------- cues
+
+# @returns a playable WAV path for one cue kind, or $null when none exists.
+function Resolve-CuePath([string]$kind) {
+  $media = Join-Path $env:WINDIR 'Media'
+  if ($kind -eq 'done') { $names = @('chimes.wav', 'ding.wav', 'notify.wav') }
+  else { $names = @('Windows Notify System Generic.wav', 'notify.wav', 'ding.wav') }
+  foreach ($name in $names) {
+    $candidate = Join-Path $media $name
+    if (Test-Path -LiteralPath $candidate) { return $candidate }
+  }
+  return $null
+}
+
+# Play one short cue asynchronously; failures only cost the sound.
+function Play-Cue([string]$kind) {
+  try {
+    $now = [Environment]::TickCount
+    $last = [int]$script:lastCueAt[$kind]
+    if (($now - $last) -lt 700) { return }
+    $script:lastCueAt[$kind] = $now
+    $cuePath = Resolve-CuePath $kind
+    if ($null -ne $cuePath) {
+      $player = New-Object System.Media.SoundPlayer $cuePath
+      $player.Play()
+      Write-Log ('cue ' + $kind + ' ' + (Split-Path -Leaf $cuePath))
+    } else {
+      if ($kind -eq 'done') { [System.Media.SystemSounds]::Asterisk.Play() } else { [System.Media.SystemSounds]::Exclamation.Play() }
+      Write-Log ('cue ' + $kind + ' (system sound)')
+    }
+  } catch {
+    Write-Log ('cue failed: ' + $_.Exception.Message)
+  }
+}
+
+# Compare the current payload with the previous one and ring for new events.
+function Note-CueEvents($state) {
+  $approvalIds = @()
+  foreach ($approval in @($state.approvals)) {
+    if ($null -ne $approval -and $null -ne $approval.id) { $approvalIds += [string]$approval.id }
+  }
+  $finishedIds = @()
+  foreach ($group in @($state.groups)) {
+    if ($null -eq $group) { continue }
+    foreach ($row in @($group.finished)) {
+      if ($null -ne $row -and $null -ne $row.id) { $finishedIds += [string]$row.id }
+    }
+  }
+  if (-not $script:cueInit) {
+    foreach ($id in $approvalIds) { $script:seenApprovals[$id] = $true }
+    foreach ($id in $finishedIds) { $script:seenFinished[$id] = $true }
+    $script:cueInit = $true
+    return
+  }
+  $newApproval = $false
+  foreach ($id in $approvalIds) {
+    if (-not $script:seenApprovals.ContainsKey($id)) {
+      $script:seenApprovals[$id] = $true
+      $newApproval = $true
+    }
+  }
+  $newDone = $false
+  foreach ($id in $finishedIds) {
+    if (-not $script:seenFinished.ContainsKey($id)) {
+      $script:seenFinished[$id] = $true
+      $newDone = $true
+    }
+  }
+  if ($newApproval -and $script:soundApproval) { Play-Cue 'approval' }
+  if ($newDone -and $script:soundDone) { Play-Cue 'done' }
+  if ($script:seenFinished.Count -gt 200) {
+    $script:seenFinished = @{}
+    foreach ($id in $finishedIds) { $script:seenFinished[$id] = $true }
+  }
+}
 function Update-Panel {
   if (-not $script:positioned) { [void](Position-Window) }
   $state = $null
@@ -931,6 +1049,18 @@ function Update-Panel {
     $script:snapHideCheck.Content = $label
     $script:snapHideCheck.ToolTip = [string]$state.ui.snapHideHint
   }
+  if ($null -ne $script:soundDoneCheck) {
+    $doneLabel = [string]$state.ui.soundDone
+    if ([string]::IsNullOrEmpty($doneLabel)) { $doneLabel = 'Done sound' }
+    $script:soundDoneCheck.Content = $doneLabel
+  }
+  if ($null -ne $script:soundApprovalCheck) {
+    $approvalLabel = [string]$state.ui.soundApproval
+    if ([string]::IsNullOrEmpty($approvalLabel)) { $approvalLabel = 'Approval sound' }
+    $script:soundApprovalCheck.Content = $approvalLabel
+    $script:soundApprovalCheck.ToolTip = [string]$state.ui.soundHint
+  }
+  Note-CueEvents $state
 
   # Finished rows clear when the user comes back to the DSH window (not before).
   $foreground = Test-DshForeground
